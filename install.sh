@@ -43,6 +43,8 @@ GUARD = Path("/usr/local/sbin/reality-guard")
 CONF = Path("/etc/reality-guard")
 SYSTEM = Path("/etc/systemd/system")
 NGINX = Path("/etc/nginx/conf.d/reality-site.conf")
+STREAM = Path("/etc/nginx/modules-enabled/99-reality-stream.conf")
+XRAY_INTERNAL = 10443
 HOOK = Path("/etc/letsencrypt/renewal-hooks/deploy/reality-nginx")
 WWW = Path("/var/www/reality-site")
 UNIT = "reality-guard.service"
@@ -240,9 +242,8 @@ def hostname(value):
 def options():
     p = argparse.ArgumentParser(prog="bash install.sh", description="3x-ui + VLESS · TCP · REALITY · Vision",
                                 allow_abbrev=False)
-    m = p.add_mutually_exclusive_group()
-    m.add_argument("-d", "--domain", metavar="DOMAIN", help="свой домен, nginx и Let's Encrypt")
-    m.add_argument("--sni", metavar="HOST", help="внешний TLS-сайт на 443, панель через SSH")
+    p.add_argument("-d", "--domain", metavar="DOMAIN", help="свой домен для сайта, панели и подписки с Let's Encrypt")
+    p.add_argument("--sni", metavar="HOST", help="внешний SNI и target REALITY. Совместим с -d")
     p.add_argument("--ip", help="публичный IPv4 сервера для ссылки (в том числе при NAT)")
     p.add_argument("--client", default="user1", help="имя клиента, по умолчанию user1")
     p.add_argument("--ssh-port", action="append", type=int, default=[], help="дополнительный локальный порт SSH")
@@ -254,14 +255,23 @@ def options():
     check(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}", a.client), "Некорректное имя клиента.")
     if a.domain is None and a.sni is None:
         check(not a.yes, "Укажите -d DOMAIN или --sni HOST.")
-        choice = ask("1 — свой домен и nginx, 2 — внешний SNI и панель через SSH [1/2]: ")
-        check(choice in ("1", "2"), "Ожидается 1 или 2.")
-        if choice == "1":
+        choice = ask("1 — свой домен для сайта и REALITY (selfsteal)\n"
+                     "2 — внешний SNI, панель через SSH, без подписки\n"
+                     "3 — свой домен для сайта, панели и подписки + внешний SNI для REALITY\n"
+                     "Выберите режим [1/2/3]: ")
+        check(choice in ("1", "2", "3"), "Ожидается 1, 2 или 3.")
+        if choice in ("1", "3"):
             a.domain = ask("Ваш домен с A-записью на VPS: ")
-        else:
+        if choice in ("2", "3"):
             a.sni = ask("Домен внешнего TLS-сайта (SNI): ")
-    a.local = a.domain is not None
-    a.host = hostname(a.domain if a.local else a.sni)
+    if a.domain is not None:
+        a.domain = hostname(a.domain)
+    a.selfsteal = a.sni is None
+    a.hybrid = bool(a.domain and not a.selfsteal)
+    a.sni = a.domain if a.selfsteal else hostname(a.sni)
+    check(not a.hybrid or a.domain != a.sni, "Внешний SNI должен отличаться от вашего домена.")
+    a.inbound_port = XRAY_INTERNAL if a.hybrid else 443
+    a.target = "127.0.0.1:8443" if a.selfsteal else a.sni + ":443"
     if a.ip is not None:
         a.ip = str(ip.IPv4Address(a.ip))
         check(ip.ip_address(a.ip).is_global and not ip.ip_address(a.ip).is_multicast,
@@ -279,6 +289,13 @@ def tls_check(host, address=None):
             print(f"{host}: сертификат проверен, {remote.version()}, h2")
 
 
+def public_ips(host):
+    ips = {ip.ip_address(r[4][0]) for r in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
+    check(ips and all(x.is_global and not x.is_multicast for x in ips),
+          f"DNS {host} должен возвращать только публичные адреса.")
+    return ips
+
+
 def preflight(a):
     check(os.geteuid() == 0 and Path("/run/systemd/system").is_dir(), "Нужны root и systemd.")
     osinfo = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines() if "=" in line)
@@ -291,8 +308,10 @@ def preflight(a):
     paths = [APP, DB.parent, INFO, GUARD, CONF, SYSTEM / UNIT, SYSTEM / TIMER, SYSTEM / REFRESH,
              SYSTEM / "x-ui.service", Path("/usr/bin/x-ui"), Path("/etc/default/x-ui"),
              Path("/var/log/x-ui"), Path("/etc/systemd/system/x-ui.service.d")]
-    if a.local:
+    if a.domain:
         paths.extend([WWW, NGINX, HOOK])
+    if a.hybrid:
+        paths.append(STREAM)
     a.paths = paths
     for path in paths:
         check(not os.path.lexists(path), f"Найден {path}. Установка только на чистый сервер.")
@@ -324,19 +343,17 @@ def preflight(a):
                 ssh.add(int(port))
     check(ssh & used and all(0 < n <= 65535 for n in ssh), "Порт SSH не найден. Укажите --ssh-port.")
     a.ssh = sorted(ssh)
-    busy = (ssh | used) & ({443, PANEL, SUB, 62789, 11111} | ({80, 8443} if a.local else set()))
+    busy = (ssh | used) & ({443, a.inbound_port, PANEL, SUB, 62789, 11111} | ({80, 8443} if a.domain else set()))
     check(not busy, f"Нужны свободные TCP-порты: {sorted(busy)}")
     addrs = {ip.ip_address(x["local"]) for iface in json.loads(output("ip", "-j", "addr"))
              for x in iface["addr_info"] if x.get("scope") == "global"}
-    dns = {ip.ip_address(r[4][0]) for r in socket.getaddrinfo(a.host, 443, type=socket.SOCK_STREAM)}
-    check(dns and all(x.is_global and not x.is_multicast for x in dns),
-          "DNS должен возвращать только публичные адреса.")
     if a.ip:
         addrs.add(ip.ip_address(a.ip))
-    if a.local:
+    if a.domain:
+        dns = public_ips(a.domain)
         check(any(x.version == 4 for x in dns) and dns <= addrs,
               "Проверьте A/AAAA. Все адреса должны вести на этот VPS. Для NAT задайте --ip.")
-        a.address = a.host
+        a.address = a.domain
     else:
         if not a.ip:
             public = [str(x) for x in addrs if x.version == 4 and x.is_global]
@@ -346,11 +363,15 @@ def preflight(a):
                 a.ip = str(ip.IPv4Address(ask("Публичный IPv4 сервера: ")))
             check(a.ip and ip.ip_address(a.ip).is_global and not ip.ip_address(a.ip).is_multicast,
                   "Укажите публичный IPv4 сервера через --ip.")
-        check(not (dns & addrs) and ip.ip_address(a.ip) not in dns, "Внешний SNI указывает на этот VPS.")
-        tls_check(a.host)
+        addrs.add(ip.ip_address(a.ip))
         a.address = a.ip
-    print(f"{distro} {release} {a.arch}, 3x-ui {VERSION}, {a.address}:443, SNI {a.host}")
-    print("Открытые TCP-порты:", sorted(ssh | ({80, 443} if a.local else {443})))
+    if not a.selfsteal:
+        check(not (public_ips(a.sni) & addrs), "Внешний SNI указывает на этот VPS.")
+        tls_check(a.sni)
+    print(f"{distro} {release} {a.arch}, 3x-ui {VERSION}, {a.address}:443, SNI {a.sni}")
+    if a.hybrid:
+        print(f"HTTPS на {a.domain} → nginx, REALITY с SNI {a.sni} → Xray на {LOCAL}:{a.inbound_port}")
+    print("Открытые TCP-порты:", sorted(ssh | ({80, 443} if a.domain else {443})))
     print("DROP сканеров:", "выкл." if a.no_rkn else "вкл.", "| Ограничения РФ в Xray:",
           "выкл." if a.no_ru_block else "вкл.")
 
@@ -359,8 +380,10 @@ def dependencies(a, tmp):
     step("Установка зависимостей без полного обновления ОС")
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     packages = ["ca-certificates", "curl", "qrencode", "nftables", "python3-bcrypt", "tar", "gzip"]
-    if a.local:
+    if a.domain:
         packages.extend(["nginx", "certbot"])
+    if a.hybrid:
+        packages.append("libnginx-mod-stream")
     run("apt-get", "-o", "Acquire::Retries=2", "update", "-qq")
     run("apt-get", "install", "-y", "--no-install-recommends", "-qq", *packages)
     archive = tmp / "x-ui.tar.gz"
@@ -380,7 +403,7 @@ def dependencies(a, tmp):
 def firewall(a):
     step("Настройка nftables для IPv4 и IPv6")
     CONF.mkdir(mode=0o700)
-    write(CONF / "config.json", json.dumps({"enabled": not a.no_rkn, "local": a.local, "ssh": a.ssh}))
+    write(CONF / "config.json", json.dumps({"enabled": not a.no_rkn, "local": bool(a.domain), "ssh": a.ssh}))
     write(CONF / "allow.txt", "# Только исключения из DROP. Открытые порты не меняются.\n" +
           (a.peer + " # IP текущего SSH-подключения\n" if a.peer else ""))
     write(CONF / "extra.txt", "# Дополнительные IP или CIDR, по одному в строке\n")
@@ -437,9 +460,34 @@ WantedBy=timers.target
     return result.returncode == 0
 
 
+def split_tls(a):
+    # Debian/Ubuntu загружают modules-enabled/*.conf вне блока http,
+    # после 50-mod-stream.conf можно объявить отдельный блок stream.
+    ipv6 = "listen [::]:443;" if Path("/proc/net/if_inet6").exists() else ""
+    write(STREAM, f"""stream {{
+    map $ssl_preread_server_name $reality_backend {{
+        {a.sni} 127.0.0.1:{a.inbound_port};
+        default 127.0.0.1:8443;
+    }}
+    server {{
+        listen 443;
+        {ipv6}
+        ssl_preread on;
+        preread_timeout 10s;
+        proxy_connect_timeout 5s;
+        proxy_timeout 1h;
+        proxy_protocol on;
+        proxy_pass $reality_backend;
+    }}
+}}
+""")
+    check("map $ssl_preread_server_name $reality_backend" in output("nginx", "-qT"),
+          "nginx не подключил конфигурацию stream из modules-enabled.")
+
+
 def website(a):
     step("nginx и сертификат Let's Encrypt")
-    domain = a.host
+    domain = a.domain
     WWW.mkdir(mode=0o755)
     write(WWW / "index.html", f"""<!doctype html>
 <html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -463,12 +511,14 @@ p{{max-width:35rem}}small{{letter-spacing:.14em;color:#44635c}}</style>
 }}
 """
     write(NGINX, base, 0o600)
+    if a.hybrid:
+        split_tls(a)
     run("nginx", "-t")
     run("systemctl", "enable", "--now", "nginx")
     run("systemctl", "reload", "nginx")
     run("certbot", "certonly", "--webroot", "-w", WWW, "-d", domain, "--cert-name", domain,
         "--non-interactive", "--agree-tos", "--register-unsafely-without-email", "--keep-until-expiring")
-    write(HOOK, "#!/bin/sh\nset -eu\n/usr/sbin/nginx -t\nsystemctl reload nginx\n", 0o755)
+    write(HOOK, "#!/bin/sh\nset -eu\n/usr/sbin/nginx -qt\nsystemctl reload nginx\n", 0o755)
     run("systemctl", "enable", "--now", "certbot.timer")
 
     def proxy(path, port):
@@ -561,8 +611,8 @@ SystemCallErrorNumber=EPERM
         for key, value in {
             "webListen": LOCAL, "webPort": str(PANEL), "webBasePath": f"/{a.web}/",
             "webCertFile": "", "webKeyFile": "", "subListen": LOCAL,
-            "subEnable": "true" if a.local else "false", "subPort": str(SUB),
-            "subPath": f"/{a.sub}/", "subURI": f"https://{a.host}/{a.sub}/" if a.local else "",
+            "subEnable": "true" if a.domain else "false", "subPort": str(SUB),
+            "subPath": f"/{a.sub}/", "subURI": f"https://{a.domain}/{a.sub}/" if a.domain else "",
             "subEncrypt": "true", "subCertFile": "", "subKeyFile": "",
         }.items():
             put(db, key, value)
@@ -618,30 +668,36 @@ def create_client(a):
     check(len(keys) == 2, "Xray не вернул пару ключей X25519.")
     private, a.pub = keys
     a.sid = secrets.token_hex(8)
-    a.target = "127.0.0.1:8443" if a.local else a.host + ":443"
     inbound = {
-        "remark": "VLESS-REALITY-Vision", "enable": True, "listen": "", "port": 443, "protocol": "vless",
+        "remark": "VLESS-REALITY-Vision", "enable": True, "protocol": "vless",
+        "listen": LOCAL if a.hybrid else "", "port": a.inbound_port,
         "shareAddrStrategy": "custom", "shareAddr": a.address,
         "settings": {"decryption": "none", "encryption": "none", "clients": []},
         "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True},
         "streamSettings": {
             "network": "tcp", "security": "reality",
-            "tcpSettings": {"acceptProxyProtocol": False, "header": {"type": "none"}},
+            "tcpSettings": {"acceptProxyProtocol": a.hybrid, "header": {"type": "none"}},
             "realitySettings": {
-                "target": a.target, "xver": 1 if a.local else 0, "show": False, "serverNames": [a.host],
+                "target": a.target, "xver": 1 if a.selfsteal else 0, "show": False, "serverNames": [a.sni],
                 "privateKey": private, "shortIds": [a.sid],
-                "settings": {"publicKey": a.pub, "fingerprint": "firefox", "serverName": a.host, "spiderX": "/"},
+                "settings": {"publicKey": a.pub, "fingerprint": "firefox", "serverName": a.sni, "spiderX": "/"},
             },
         },
     }
     inbound_id = api(a, "inbounds/add", inbound)["id"]
+    if a.hybrid:
+        # 3x-ui публикует внешний адрес для всех клиентов этого inbound.
+        api(a, "hosts/add", {"inboundIds": [inbound_id], "remark": "REALITY",
+                             "hosts": [a.domain], "port": 443, "security": "same",
+                             "sni": a.sni, "snis": [a.sni], "fingerprint": "firefox",
+                             "randomCount": 1})
     api(a, "clients/add", {"client": {"email": a.client, "flow": FLOW, "enable": True},
                             "inboundIds": [inbound_id]})
     client = api(a, "clients/get/" + a.client)
     client = client.get("client", client)
     a.uid = str(uuid.UUID(client["uuid"]))
     check(re.fullmatch(r"[a-zA-Z0-9_-]+", client["subId"]), "Некорректный ID подписки.")
-    a.sub_url = f"https://{a.host}/{a.sub}/" + client["subId"] if a.local else ""
+    a.sub_url = f"https://{a.domain}/{a.sub}/" + client["subId"] if a.domain else ""
     run("systemctl", "stop", "x-ui")
     with database() as db:
         if cfg:
@@ -654,11 +710,11 @@ def create_client(a):
 
 def credentials(a):
     fields = {"type": "tcp", "encryption": "none", "security": "reality", "flow": FLOW,
-              "sni": a.host, "fp": "firefox", "pbk": a.pub, "sid": a.sid, "spx": "/"}
+              "sni": a.sni, "fp": "firefox", "pbk": a.pub, "sid": a.sid, "spx": "/"}
     a.link = f"vless://{a.uid}@{a.address}:443?{url.urlencode(fields)}#{a.client}"
-    a.panel_url = f"https://{a.host}/{a.web}/" if a.local else f"http://127.0.0.1:{PANEL}/{a.web}/"
-    lines = ["3x-ui · VLESS · REALITY · Vision"]
-    if not a.local:
+    a.panel_url = f"https://{a.domain}/{a.web}/" if a.domain else f"http://127.0.0.1:{PANEL}/{a.web}/"
+    lines = ["3x-ui · VLESS · REALITY · Vision", f"Сервер: {a.address}:443", f"SNI REALITY: {a.sni}"]
+    if not a.domain:
         lines += ["На своём компьютере откройте туннель и оставьте окно открытым:",
                   f"ssh -N -L 127.0.0.1:{PANEL}:127.0.0.1:{PANEL} -p {a.ssh[0]} root@{a.address}",
                   "При необходимости замените root и порт на свои данные SSH."]
@@ -673,8 +729,8 @@ def web_request(a, endpoint):
     # URL с секретным путём передаём по stdin, не в аргументах процесса.
     cmd = ["curl", "-q", "-fsS", "--noproxy", "*", "--max-time", "12",
            "-A", "curl/8.0", "--config", "-"]
-    if a.local:
-        cmd.extend(["--resolve", f"{a.host}:443:{LOCAL}"])
+    if a.domain:
+        cmd.extend(["--resolve", f"{a.domain}:443:{LOCAL}"])
     proc = sp.run(cmd, input=f'url = "{endpoint}"\n', capture_output=True, text=True)
     check(proc.returncode == 0 and proc.stdout, f"HTTP-проверка не прошла, curl {proc.returncode}.")
     return proc.stdout
@@ -682,9 +738,15 @@ def web_request(a, endpoint):
 
 def runtime(a):
     cfg = json.loads((APP / "bin/config.json").read_text())
-    ib = next((i for i in cfg["inbounds"] if str(i.get("port")) == "443"), None)
-    check(ib and ib["protocol"] == "vless", "В Xray пока нет входящего VLESS на 443.")
+    ib = next((i for i in cfg["inbounds"] if str(i.get("port")) == str(a.inbound_port)), None)
+    check(ib and ib["protocol"] == "vless", f"В Xray пока нет входящего VLESS на {a.inbound_port}.")
     stream = ib["streamSettings"]
+    if a.hybrid:
+        check(ib.get("listen") == LOCAL and stream.get("tcpSettings", {}).get("acceptProxyProtocol"),
+              "Xray должен принимать PROXY protocol только на локальном порту.")
+    reality = stream.get("realitySettings", {})
+    check(reality.get("target", reality.get("dest")) == a.target and a.sni in reality.get("serverNames", []),
+          "Не совпадают цель или SNI REALITY.")
     check(stream["security"] == "reality" and any(
         c.get("id") == a.uid and c.get("flow") == FLOW for c in ib["settings"]["clients"]),
         "Xray не применил REALITY или Vision.")
@@ -706,7 +768,7 @@ def tunnel_test(a, tmp):
         "settings": {"vnext": [{"address": LOCAL, "port": 443, "users": [
             {"id": a.uid, "encryption": "none", "flow": FLOW}]}]},
         "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
-            "serverName": a.host, "fingerprint": "firefox", "password": a.pub, "shortId": a.sid, "spiderX": "/"}},
+            "serverName": a.sni, "fingerprint": "firefox", "password": a.pub, "shortId": a.sid, "spiderX": "/"}},
     }
     test = tmp / "client.json"
     write(test, json.dumps({"log": {"loglevel": "none"}, "inbounds": [incoming], "outbounds": [outgoing]}))
@@ -732,21 +794,19 @@ def verify(a, tmp):
     step("Проверка фактического конфига Xray, панели и тестового клиента")
     retry(lambda: runtime(a))
     retry(lambda: web_request(a, a.panel_url), timeout=30)
-    if a.local:
-        tls_check(a.host, LOCAL)
-        web_request(a, "https://" + a.host + "/")
+    if a.domain:
+        tls_check(a.domain, LOCAL)
+        web_request(a, "https://" + a.domain + "/")
         encoded = web_request(a, a.sub_url).strip()
         links = base64.b64decode(encoded + "===").decode().splitlines()
-        for value in links:
-            parsed = url.urlsplit(value)
-            q = dict(url.parse_qsl(parsed.query))
-            if (parsed.scheme == "vless" and parsed.hostname == a.host and parsed.port == 443
-                    and parsed.username == a.uid and q.get("security") == "reality"
-                    and q.get("flow") == FLOW and q.get("pbk") == a.pub
-                    and q.get("sid") == a.sid and q.get("sni") == a.host):
-                break
-        else:
-            raise RuntimeError("В подписке нет ожидаемого ключа REALITY Vision.")
+        check(len(links) == 1, "В подписке первого клиента ожидалась одна ссылка.")
+        parsed = url.urlsplit(links[0])
+        q = dict(url.parse_qsl(parsed.query))
+        check(parsed.scheme == "vless" and parsed.hostname == a.address and parsed.port == 443
+              and parsed.username == a.uid and q.get("security") == "reality"
+              and q.get("flow") == FLOW and q.get("pbk") == a.pub
+              and q.get("sid") == a.sid and q.get("sni") == a.sni,
+              "В подписке нет ожидаемого ключа REALITY Vision.")
         run("systemctl", "is-active", "--quiet", "certbot.timer")
     run("systemctl", "is-active", "--quiet", UNIT)
     run("nft", "list", "chain", "inet", "reality_guard", "input", capture=True)
@@ -760,7 +820,7 @@ def show(a):
     print(f"\nДанные сохранены в {INFO} (права 600).")
     if sys.stdout.isatty():
         print(INFO.read_text())
-        print("QR подписки" if a.local else "QR прямого ключа")
+        print("QR подписки" if a.domain else "QR прямого ключа")
         run("qrencode", "-t", "ANSIUTF8", input=a.sub_url or a.link)
 
 
@@ -772,7 +832,7 @@ def rollback(a):
     if (SYSTEM / TIMER).exists():
         succeeds("systemctl", "disable", "--now", TIMER)
         succeeds("systemctl", "stop", REFRESH)
-    if a.local and NGINX.exists():
+    if a.domain and NGINX.exists():
         succeeds("systemctl", "stop", "nginx")
     if (SYSTEM / UNIT).exists():
         succeeds("systemctl", "disable", "--now", UNIT)
@@ -795,7 +855,7 @@ def main():
         print("Проверка пройдена. Установка не запускалась.")
         return 0
     print("Будет включён входящий фильтр nftables. Проверьте порт SSH.")
-    if a.local:
+    if a.domain:
         print("При установке Certbot примет условия Let's Encrypt и запросит сертификат без email.")
     if not a.yes and ask("Продолжить установку? [y/N] ").lower() not in ("y", "yes", "д", "да"):
         print("Отменено.")
@@ -810,7 +870,7 @@ def main():
         a.web, a.sub = secrets.token_hex(16), secrets.token_hex(16)
         try:
             a.lists_ok = firewall(a)
-            if a.local:
+            if a.domain:
                 website(a)
             init_panel(a, unpacked)
             create_client(a)
